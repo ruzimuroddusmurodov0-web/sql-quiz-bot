@@ -549,6 +549,7 @@ async def send_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         correct_option_id=yangi_togri,
         explanation=izoh,
         is_anonymous=False,
+        open_period=20,
         reply_markup=tugma,
     )
 
