@@ -10,12 +10,17 @@ from telegram import (
     InlineKeyboardMarkup,
     Poll,
     Update,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
 )
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    PollAnswerHandler,
+    filters,
 )
 
 # BotFather bergan tokenni shu yerga qo'ying (qo'shtirnoq ichiga)
@@ -496,25 +501,47 @@ QUESTIONS = [
 ]
 
 
-async def send_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
-    # har bir savol bir marta chiqadi, hammasi tugagach qaytadan aralashtiriladi
-    navbat = context.user_data.get("navbat")
-    if not navbat:
-        navbat = list(range(len(QUESTIONS)))
-        random.shuffle(navbat)
-    savol, variantlar, togri, izoh = QUESTIONS[navbat.pop()]
-    context.user_data["navbat"] = navbat
+START_TEXT = "🚀 Testni boshlash"
+FINISH_TEXT = "🏁 Testni yakunlash"
 
-    # variantlar tartibini aralashtiramiz, to'g'ri javob raqamini ham yangilaymiz
+
+def test_keyboard():
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(START_TEXT), KeyboardButton(FINISH_TEXT)]],
+        resize_keyboard=True,
+        one_time_keyboard=False,
+        is_persistent=True,
+    )
+
+
+async def send_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    user_data = context.user_data
+    if not user_data.get("test_active"):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Avval 🚀 Testni boshlash tugmasini bosing.",
+            reply_markup=test_keyboard(),
+        )
+        return
+
+    navbat = user_data.get("navbat", [])
+    if not navbat:
+        await finish_test_by_chat(chat_id, context)
+        return
+
+    savol, variantlar, togri, izoh = QUESTIONS[navbat.pop()]
+    user_data["navbat"] = navbat
+
+    # Javob variantlarini aralashtiramiz va to‘g‘ri javob indeksini moslaymiz.
     juftlar = list(enumerate(variantlar))
     random.shuffle(juftlar)
     aralash = [matn for _, matn in juftlar]
-    yangi_togri = [i for i, (eski, _) in enumerate(juftlar) if eski == togri][0]
+    yangi_togri = next(i for i, (eski, _) in enumerate(juftlar) if eski == togri)
 
     tugma = InlineKeyboardMarkup(
         [[InlineKeyboardButton("Keyingi savol ➡️", callback_data="next")]]
     )
-    await context.bot.send_poll(
+    message = await context.bot.send_poll(
         chat_id=chat_id,
         question=savol,
         options=aralash,
@@ -525,23 +552,121 @@ async def send_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=tugma,
     )
 
+    # Poll javoblarini aynan shu foydalanuvchi va test urinishiga bog‘laymiz.
+    polls = context.bot_data.setdefault("quiz_polls", {})
+    polls[message.poll.id] = {
+        "user_id": user_data["user_id"],
+        "session_id": user_data["session_id"],
+        "correct_option_id": yangi_togri,
+    }
+
+
+async def start_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    old_session = context.user_data.get("session_id", 0)
+    context.user_data.clear()
+    context.user_data.update({
+        "user_id": user_id,
+        "session_id": old_session + 1,
+        "test_active": True,
+        "navbat": random.sample(range(len(QUESTIONS)), len(QUESTIONS)),
+        "answers": {},
+    })
+    await update.message.reply_text(
+        f"Yangi test boshlandi! Jami {len(QUESTIONS)} ta savol bor.\n"
+        "Testni istalgan payt 🏁 Testni yakunlash tugmasi bilan tugatishingiz mumkin.",
+        reply_markup=test_keyboard(),
+    )
+    await send_question(update.effective_chat.id, context)
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Salom! Bu SQL bo'yicha test bot.\n"
-        "Har savolda 4 ta variant bo'ladi, to'g'risini toping.\n"
-        "Boshlash uchun /savol ni bosing."
+        "Salom! Bu SQL bo‘yicha test bot.\n"
+        "🚀 Testni boshlash tugmasini bossangiz, yangi test boshlanadi.\n"
+        "🏁 Testni yakunlash tugmasi natijangizni chiqaradi.",
+        reply_markup=test_keyboard(),
     )
 
 
 async def savol(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await send_question(update.effective_chat.id, context)
+    # Eski /savol buyrug‘i ham ishlayveradi.
+    if not context.user_data.get("test_active"):
+        await start_test(update, context)
+    else:
+        await send_question(update.effective_chat.id, context)
 
 
 async def keyingi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+    if not context.user_data.get("test_active"):
+        await query.message.reply_text(
+            "Bu test yakunlangan. Yangi test uchun 🚀 Testni boshlash tugmasini bosing.",
+            reply_markup=test_keyboard(),
+        )
+        return
     await send_question(query.message.chat_id, context)
+
+
+async def poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    answer = update.poll_answer
+    poll_info = context.bot_data.get("quiz_polls", {}).get(answer.poll_id)
+    if not poll_info:
+        return
+
+    user = answer.user
+    if not user or user.id != poll_info["user_id"]:
+        return
+
+    # Faqat hozirgi test urinishidagi javoblar hisobga olinadi.
+    user_data = context.application.user_data.get(user.id)
+    if not user_data or not user_data.get("test_active"):
+        return
+    if user_data.get("session_id") != poll_info["session_id"]:
+        return
+
+    answers = user_data.setdefault("answers", {})
+    if answer.option_ids:
+        answers[answer.poll_id] = answer.option_ids[0] == poll_info["correct_option_id"]
+    else:
+        answers.pop(answer.poll_id, None)
+
+
+async def finish_test_by_chat(chat_id: int, context: ContextTypes.DEFAULT_TYPE):
+    user_data = context.user_data
+    if not user_data.get("test_active"):
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Hozir faol test yo‘q. Yangi test uchun 🚀 Testni boshlash tugmasini bosing.",
+            reply_markup=test_keyboard(),
+        )
+        return
+
+    answers = user_data.get("answers", {})
+    attempted = len(answers)
+    correct = sum(1 for is_correct in answers.values() if is_correct)
+    incorrect = attempted - correct
+    percent = round(correct / attempted * 100) if attempted else 0
+    total = len(QUESTIONS)
+    user_data["test_active"] = False
+
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "📊 TEST NATIJASI\n\n"
+            f"Javob berilgan savollar: {attempted}/{total}\n"
+            f"To‘g‘ri javoblar: {correct}\n"
+            f"Noto‘g‘ri javoblar: {incorrect}\n"
+            f"Natija: {percent}%\n\n"
+            "Yangi urinish uchun 🚀 Testni boshlash tugmasini bosing."
+        ),
+        reply_markup=test_keyboard(),
+    )
+
+
+async def finish_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await finish_test_by_chat(update.effective_chat.id, context)
 
 
 class HealthCheck(BaseHTTPRequestHandler):
@@ -567,6 +692,9 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("savol", savol))
     app.add_handler(CallbackQueryHandler(keyingi, pattern="^next$"))
+    app.add_handler(PollAnswerHandler(poll_answer))
+    app.add_handler(MessageHandler(filters.Regex(r"^🚀 Testni boshlash$"), start_test))
+    app.add_handler(MessageHandler(filters.Regex(r"^🏁 Testni yakunlash$"), finish_test))
 
     print("SQL Quiz Bot ishga tushdi!")
     app.run_polling()
