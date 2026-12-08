@@ -3,7 +3,8 @@ import os
 from dotenv import load_dotenv
 
 load_dotenv()
-
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -543,12 +544,31 @@ async def keyingi(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_question(query.message.chat_id, context)
 
 
+class HealthCheck(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"SQL Quiz Bot is running!")
+
+    def log_message(self, format, *args):
+        pass
+
+
 def main():
+    if not TOKEN:
+        raise ValueError("BOT_TOKEN topilmadi!")
+
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheck)
+
+    Thread(target=server.serve_forever, daemon=True).start()
+
     app = ApplicationBuilder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("savol", savol))
     app.add_handler(CallbackQueryHandler(keyingi, pattern="^next$"))
-    print("Bot ishga tushdi...")
+
+    print("SQL Quiz Bot ishga tushdi!")
     app.run_polling()
 
 
